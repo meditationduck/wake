@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import time
 from functools import partial
 from pathlib import Path
@@ -299,6 +300,9 @@ class PytestWakePluginSingle:
         if self._debug:
             set_exception_handler(partial(attach_debugger, seed=self._random_seeds[0]))
 
+        # handle SIGTERM like Ctrl+C so that the run is finalized and coverage exported
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+
         if coverage:
             queue = SimpleQueue()
 
@@ -360,14 +364,24 @@ class PytestWakePluginSingle:
                 if session.shouldstop:
                     raise session.Interrupted(session.shouldstop)
         finally:
-            if isinstance(handler, CoverageHandler):
-                queue.put(handler.get_contract_ide_coverage())
-                queue.put(None)
-            elif isinstance(handler, NativeCoverageHandler):
-                from wake_rs import sync_coverage
+            if handler is not None:
+                # do not let another signal interrupt the final coverage export
+                previous_handlers = [
+                    (s, signal.signal(s, signal.SIG_IGN))
+                    for s in (signal.SIGINT, signal.SIGTERM)
+                ]
+                try:
+                    if isinstance(handler, CoverageHandler):
+                        queue.put(handler.get_contract_ide_coverage())
+                    else:
+                        from wake_rs import sync_coverage
 
-                sync_coverage()
-                queue.put(None)
+                        sync_coverage()
+                finally:
+                    queue.put(None)
+                    thread.join()
+                    for s, h in previous_handlers:
+                        signal.signal(s, h)
 
             chain_interfaces_manager.close_all()
 

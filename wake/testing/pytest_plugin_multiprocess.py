@@ -110,6 +110,14 @@ class PytestWakePluginMultiprocess:
             ctx_manager.__exit__(None, None, None)
         self._ctx_managers.clear()
 
+    def _signal_handler(self, signum, frame):
+        # the server forwards signals it receives, so the same one may arrive twice
+        if self._keyboard_interrupt:
+            return
+        self._keyboard_interrupt = True
+        self._queue.put(("keyboard_interrupt", self._index))
+        pytest.exit("Keyboard interrupt", returncode=0)
+
     def _exception_handler(
         self,
         e_type: Optional[Type[BaseException]],
@@ -165,6 +173,9 @@ class PytestWakePluginMultiprocess:
             stream=sys.stdout,
             force=True,  # pyright: ignore reportGeneralTypeIssues
         )
+
+        signal.signal(signal.SIGINT, self._signal_handler)
+        signal.signal(signal.SIGTERM, self._signal_handler)
 
     def pytest_unconfigure(self, config: pytest.Config):
         chain_interfaces_manager.close_all()
@@ -312,13 +323,6 @@ class PytestWakePluginMultiprocess:
 
         pickling_support.install()
 
-        def sigint_handler(signum, frame):
-            self._keyboard_interrupt = True
-            self._queue.put(("keyboard_interrupt", self._index))
-            pytest.exit("Keyboard interrupt", returncode=0)
-
-        signal.signal(signal.SIGINT, sigint_handler)
-
         if self._debug:
             set_exception_handler(self._exception_handler)
 
@@ -351,6 +355,8 @@ class PytestWakePluginMultiprocess:
             else:
                 from wake_rs import set_coverage_callback
 
+                coverage_timeout: Optional[float] = 0.125
+
                 def coverage_callback(
                     coverage: Dict[str, Dict[Tuple[int, int], int]]
                 ) -> None:
@@ -361,7 +367,7 @@ class PytestWakePluginMultiprocess:
                                 self._index,
                                 coverage,
                             ),
-                            timeout=0.125,
+                            timeout=coverage_timeout,
                         )
                     except queue.Full:
                         pass
@@ -370,35 +376,40 @@ class PytestWakePluginMultiprocess:
 
         try:
             indexes = self._conn.recv()
-            for i in range(len(indexes)):
-                # set random seed before each test item
+            try:
+                for i in range(len(indexes)):
+                    # set random seed before each test item
 
-                random.seed(self._random_seed)
-                console.print(f"Setting random seed '{self._random_seed.hex()}'")
+                    random.seed(self._random_seed)
+                    console.print(f"Setting random seed '{self._random_seed.hex()}'")
 
-                item = session.items[indexes[i]]
-                nextitem = (
-                    session.items[indexes[i + 1]] if i + 1 < len(indexes) else None
-                )
-                item.config.hook.pytest_runtest_protocol(item=item, nextitem=nextitem)
-                if session.shouldfail:
-                    raise session.Failed(session.shouldfail)
-                if session.shouldstop:
-                    raise session.Interrupted(session.shouldstop)
-
-            # final coverage sync
-            if isinstance(self._coverage, CoverageHandler):
-                self._queue.put(
-                    (
-                        "coverage",
-                        self._index,
-                        self._coverage.get_contract_ide_coverage(),
+                    item = session.items[indexes[i]]
+                    nextitem = (
+                        session.items[indexes[i + 1]] if i + 1 < len(indexes) else None
                     )
-                )
-            elif isinstance(self._coverage, NativeCoverageHandler):
-                from wake_rs import sync_coverage
+                    item.config.hook.pytest_runtest_protocol(
+                        item=item, nextitem=nextitem
+                    )
+                    if session.shouldfail:
+                        raise session.Failed(session.shouldfail)
+                    if session.shouldstop:
+                        raise session.Interrupted(session.shouldstop)
+            finally:
+                # final coverage sync, also when interrupted
+                if isinstance(self._coverage, CoverageHandler):
+                    self._queue.put(
+                        (
+                            "coverage",
+                            self._index,
+                            self._coverage.get_contract_ide_coverage(),
+                        )
+                    )
+                elif isinstance(self._coverage, NativeCoverageHandler):
+                    from wake_rs import sync_coverage
 
-                sync_coverage()
+                    # do not drop the final coverage when the queue is full
+                    coverage_timeout = None
+                    sync_coverage()
 
         finally:
             chain_interfaces_manager.close_all()

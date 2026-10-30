@@ -126,6 +126,9 @@ class PytestWakePluginMultiprocessServer:
 
         self._queue = multiprocessing.Queue(1000)
 
+        # handle SIGTERM like Ctrl+C so that the workers are stopped and coverage exported
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+
         for i in range(self._proc_count):
             crash_logs_process_dir = crash_logs_dir / f"process-{i}"
             crash_logs_process_dir.mkdir(parents=True, exist_ok=True)
@@ -157,7 +160,18 @@ class PytestWakePluginMultiprocessServer:
                 parent_conn,
             )
             p.start()
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    def _forward_signal(self, signum, frame):
+        # keep receiving messages so that the final coverage of the workers is exported
+        if os.name == "nt":
+            # Ctrl+C reaches the workers through the console, os.kill would terminate them
+            return
+        for p, _ in self._processes.values():
+            if p.pid is not None:
+                try:
+                    os.kill(p.pid, signum)
+                except ProcessLookupError:
+                    pass
 
     def pytest_sessionfinish(self, session: pytest.Session):
         self._queue.cancel_join_thread()
@@ -209,6 +223,9 @@ class PytestWakePluginMultiprocessServer:
                 raise Exception(
                     f"Collected different tests in processes:\n{collected[0]}\n{collected[i]}"
                 )
+
+        signal.signal(signal.SIGINT, self._forward_signal)
+        signal.signal(signal.SIGTERM, self._forward_signal)
 
         for i in range(self._proc_count):
             if self._dist == "uniform":
